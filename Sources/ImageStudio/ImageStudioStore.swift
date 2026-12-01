@@ -421,6 +421,47 @@ final class ImageStudioStore: ObservableObject {
         rescanLibrary()
     }
 
+    /// 删除单张参考图：挪进 .trash（和整条删除一样不做硬删除）。
+    /// 文件夹条目删掉文件后条目保留；散图条目（单个图片文件）删掉后条目自然消失。
+    /// 删的正好是封面时，把 entry.json 的 cover 换成剩下的第一张。
+    /// 返回重新扫描后的条目（散图条目删掉后返回 nil）。
+    @discardableResult
+    func deleteEntryImage(_ entry: LibraryEntry, file: String) throws -> LibraryEntry? {
+        let src: URL = entry.isFolder
+            ? categoryDir(entry.category).appendingPathComponent(entry.id).appendingPathComponent(file)
+            : categoryDir(entry.category).appendingPathComponent(file)
+        guard FileManager.default.fileExists(atPath: src.path) else {
+            throw StudioError(message: "找不到参考图 \(file)")
+        }
+        let dstDir = trashRoot.appendingPathComponent(entry.category.rawValue, isDirectory: true)
+        try FileManager.default.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        let unique = "\(entry.id)-\(Int(Date().timeIntervalSince1970))-\(file)"
+        try FileManager.default.moveItem(at: src, to: dstDir.appendingPathComponent(unique))
+
+        // 文件夹条目：删的是封面就换成剩下的第一张（没有则清空，扫描时按无封面处理）
+        if entry.isFolder {
+            let folder = categoryDir(entry.category).appendingPathComponent(entry.id)
+            let metaURL = folder.appendingPathComponent("entry.json")
+            if let data = try? Data(contentsOf: metaURL),
+               var meta = try? StudioJSON.decoder().decode(LibraryEntryMeta.self, from: data),
+               meta.cover == file {
+                let remaining = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+                    .filter {
+                        !$0.hasPrefix(".")
+                            && Self.imageExtensions.contains(($0 as NSString).pathExtension.lowercased())
+                    }
+                    .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                meta.cover = remaining.first
+                meta.updatedAt = Date()
+                if let encoded = try? StudioJSON.prettyEncoder().encode(meta) {
+                    try? encoded.write(to: metaURL, options: .atomic)
+                }
+            }
+        }
+        rescanLibrary()
+        return library[entry.category]?.first(where: { $0.id == entry.id })
+    }
+
     // MARK: - 日程联动（对应 schedule-link.js）
 
     /// 日程此刻那一段 + 她的穿搭；读不到返回 nil，照旧走默认服饰规则

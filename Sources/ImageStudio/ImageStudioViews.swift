@@ -308,26 +308,64 @@ struct StudioAddEntrySheet: View {
     }
 }
 
-/// 条目详情：参考图网格 + 编辑元信息
+/// 条目详情：参考图网格（可单张删除） + 编辑元信息
 struct StudioEntryDetailView: View {
     @EnvironmentObject private var app: AppState
+    @Environment(\.dismiss) private var dismiss
     let entry: LibraryEntry
     @State private var description = ""
     @State private var persona = ""
     @State private var traits = ""
     @State private var defaultOutfit = ""
     @State private var saved = false
+    /// 待确认删除的参考图文件名
+    @State private var pendingDelete: String?
+    @State private var deleteError: String?
+
+    /// 库重扫后取最新快照（删图后传进来的 entry 就不准了）
+    private var currentEntry: LibraryEntry? {
+        app.studio.library[entry.category]?.first(where: { $0.id == entry.id })
+    }
+    private var displayEntry: LibraryEntry { currentEntry ?? entry }
 
     var body: some View {
         Form {
-            Section("参考图") {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(entry.images, id: \.self) { file in
-                            StudioLibraryThumb(entry: entry, file: file)
+            Section {
+                let images = displayEntry.images
+                if images.isEmpty {
+                    Text("还没有参考图。生图时这个条目只按文字描述参与组合。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(images, id: \.self) { file in
+                                ZStack(alignment: .topTrailing) {
+                                    StudioLibraryThumb(entry: displayEntry, file: file)
+                                    Button {
+                                        pendingDelete = file
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .frame(width: 24, height: 24)
+                                            .background(Circle().fill(Color.black.opacity(0.55)))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(3)
+                                    .accessibilityLabel("删除参考图 \(file)")
+                                }
+                            }
                         }
+                        .padding(.vertical, 2)
                     }
                 }
+                if let deleteError {
+                    Text(deleteError).font(.footnote).foregroundStyle(.orange)
+                }
+            } header: {
+                Text("参考图")
+            } footer: {
+                Text("点缩略图右上角的 × 可删除这张参考图；删除的文件会挪进 App 回收目录（.trash），不会永久删除。")
             }
             Section("信息") {
                 row("id", entry.id)
@@ -362,11 +400,38 @@ struct StudioEntryDetailView: View {
         }
         .navigationTitle(entry.name)
         .navigationBarTitleDisplayMode(.inline)
+        .alert("删除这张参考图？", isPresented: deleteAlertBinding, presenting: pendingDelete) { file in
+            Button("删除", role: .destructive) { deleteImage(file) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text(displayEntry.images.count == 1
+                 ? "这是最后一张参考图，删除后这个条目将没有参考图，生图时只用文字描述。文件会挪进 App 的回收目录（.trash），不会永久删除。"
+                 : "这张参考图会挪进 App 的回收目录（.trash），不会永久删除。")
+        }
+        .onChange(of: currentEntry?.id) { _, newID in
+            // 散图条目（单个图片文件）删掉唯一一张图后条目消失，详情页自动退回列表
+            if newID == nil { dismiss() }
+        }
         .onAppear {
             description = entry.descriptionText
             persona = entry.persona
             traits = entry.traits
             defaultOutfit = entry.defaultOutfit
+        }
+    }
+
+    private var deleteAlertBinding: Binding<Bool> {
+        Binding(get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } })
+    }
+
+    private func deleteImage(_ file: String) {
+        deleteError = nil
+        do {
+            try app.studio.deleteEntryImage(displayEntry, file: file)
+            saved = false
+        } catch {
+            deleteError = error.localizedDescription
         }
     }
 

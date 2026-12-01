@@ -387,6 +387,71 @@ final class ImageStudioTests: XCTestCase {
         XCTAssertFalse(trash.isEmpty, "删除应挪进 .trash，不做硬删除")
     }
 
+    // MARK: 单张参考图删除
+
+    func testDeleteOneReferenceImageMovesToTrashAndFixesCover() throws {
+        let store = makeStore()
+        let entry = try store.createEntry(category: .characters, name: "小鱼",
+                                          aliases: [], tags: [], description: "",
+                                          images: [stubPNGData(), stubPNGData()])
+        XCTAssertEqual(entry.images, ["01.png", "02.png"])
+        XCTAssertEqual(entry.coverFile, "01.png")
+
+        // 删掉封面：剩下的一张自动接替封面，条目保留
+        let updated = try XCTUnwrap(try store.deleteEntryImage(entry, file: "01.png"))
+        XCTAssertEqual(updated.images, ["02.png"])
+        XCTAssertEqual(updated.coverFile, "02.png")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.entryImageURL(entry, file: "01.png").path))
+        XCTAssertTrue(updated.images.allSatisfy {
+            FileManager.default.fileExists(atPath: store.entryImageURL(updated, file: $0).path)
+        })
+        // entry.json 的封面也同步改了
+        let metaData = try Data(contentsOf: store.categoryDir(.characters)
+            .appendingPathComponent("小鱼").appendingPathComponent("entry.json"))
+        let meta = try StudioJSON.decoder().decode(LibraryEntryMeta.self, from: metaData)
+        XCTAssertEqual(meta.cover, "02.png")
+
+        // 删掉最后一张：条目还在，只是没有参考图了
+        let emptied = try XCTUnwrap(try store.deleteEntryImage(updated, file: "02.png"))
+        XCTAssertTrue(emptied.images.isEmpty)
+        XCTAssertTrue(store.library[.characters]?.contains { $0.id == "小鱼" } ?? false)
+
+        // 两次删除都进了回收目录，没有硬删除
+        let trash = try XCTUnwrap(try? FileManager.default.contentsOfDirectory(
+            at: root.appendingPathComponent(".trash/characters"), includingPropertiesForKeys: nil))
+        XCTAssertEqual(trash.count, 2)
+    }
+
+    func testDeleteSingleFileEntryDisappears() throws {
+        let store = makeStore()
+        // 散图条目：直接把一张图丢进 characters 目录（不走 createEntry 的文件夹）
+        let dir = store.categoryDir(.characters)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("散图.png")
+        try stubPNGData().write(to: fileURL)
+        store.rescanLibrary()
+        let entry = try XCTUnwrap(store.library[.characters]?.first { $0.id == "散图" })
+        XCTAssertFalse(entry.isFolder)
+
+        let gone = try store.deleteEntryImage(entry, file: "散图.png")
+        XCTAssertNil(gone, "散图条目删掉唯一一张图后应该消失")
+        XCTAssertNil(store.library[.characters]?.first { $0.id == "散图" })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        let trash = try XCTUnwrap(try? FileManager.default.contentsOfDirectory(
+            at: root.appendingPathComponent(".trash/characters"), includingPropertiesForKeys: nil))
+        XCTAssertEqual(trash.count, 1)
+    }
+
+    func testDeleteMissingReferenceImageThrows() throws {
+        let store = makeStore()
+        let entry = try store.createEntry(category: .characters, name: "小鱼",
+                                          aliases: [], tags: [], description: "",
+                                          images: [stubPNGData()])
+        XCTAssertThrowsError(try store.deleteEntryImage(entry, file: "不存在.png")) { error in
+            XCTAssertTrue(error.localizedDescription.contains("找不到参考图"))
+        }
+    }
+
     // MARK: 生成（离线桩）
 
     func testGenerateOfflineSuccessWritesOutputsAndHistory() async throws {
