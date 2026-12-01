@@ -4,9 +4,13 @@ import Foundation
 //
 // OpenAI 兼容 images 接口：
 //   无参考图 → POST {base}/v1/images/generations（JSON）
-//   有参考图 → POST {base}/v1/images/edits（multipart，多张用 image[]）；
-//              不少中转没实现 edits，请求失败时降级为纯文字生成并记一条 note（与桌面端一致）；
-//              注意只有「请求失败」才降级，请求成功但响应异常要如实报错，避免重复扣费。
+//   有参考图 → 两条通道，按模型名先试更可能可用的一条，失败再换另一条：
+//             · 千问 / 万相兼容（qwen-image / wan）：同一个 generations 接口带顶层 image 字段，
+//               传 data URI（单张字符串、多张数组，qwen-image-2.1-pro 最多 10 张）。
+//               千问兼容接口明确不支持 /images/edits 的 multipart 形式。
+//             · OpenAI 官方：POST {base}/v1/images/edits（multipart，多张用 image[]）。
+//             两条都失败才降级为纯文字生成并记一条 note（参考图未生效）。
+//             注意只有「请求失败」才换通道/降级，请求成功但响应异常要如实报错，避免重复扣费。
 // 响应 data[] 里 b64_json 或 url 都认；url 需要下载（失败重试 3 次）。
 // 65535 原生异步任务接口是桌面端专属，这里不实现。
 
@@ -109,7 +113,8 @@ struct ImageStudioClient: Sendable {
 
     // MARK: 入口
 
-    /// 一次生图。refURLs 为本地参考图路径；有参考图先试 edits，请求失败降级 generations。
+    /// 一次生图。refURLs 为本地参考图路径；有参考图时按模型选参考图通道，
+    /// 一条走不通换另一条，最后才降级为纯文字生成（会记一条 note）。
     func generate(config: StudioConfig, prompt: String, refURLs: [URL], aspect: String) async throws -> Outcome {
         let base = try Self.v1Base(config.api.baseURL)
         guard !config.api.apiKey.trimmingCharacters(in: .whitespaces).isEmpty else {
@@ -118,69 +123,44 @@ struct ImageStudioClient: Sendable {
         let auth = "Bearer \(config.api.apiKey)"
         let size = Self.pixelSize(aspect)
         let timeout = TimeInterval(max(30, config.api.timeoutSec))
-
         var notes: [String] = []
+
         if !refURLs.isEmpty {
-            var editsData: Data?
-            do {
-                // multipart 里要读整份参考图，放后台拼，不占主线程
-                let preparation = Task.detached(priority: .userInitiated) {
-                    try Self.editsMultipart(model: config.api.model, prompt: prompt,
-                                            size: size, quality: config.api.quality,
-                                            refURLs: refURLs)
+            // 千问 / 万相模型优先走 generations 的 image 字段（该接口不支持 edits）；
+            // 其它模型先试 OpenAI 官方 edits。第一通道失败就换第二通道，都失败才降级纯文字。
+            let transports: [RefTransport] = Self.prefersInlineImageRefs(model: config.api.model)
+                ? [.inlineImage, .edits] : [.edits, .inlineImage]
+            var refsData: Data?
+            var lastFailure = ""
+            for transport in transports {
+                do {
+                    switch transport {
+                    case .inlineImage:
+                        refsData = try await sendInlineRefs(base: base, auth: auth, config: config,
+                                                            prompt: prompt, size: size,
+                                                            refURLs: refURLs, timeout: timeout)
+                    case .edits:
+                        refsData = try await sendEdits(base: base, auth: auth, config: config,
+                                                       prompt: prompt, size: size,
+                                                       refURLs: refURLs, timeout: timeout)
+                    }
+                    break
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if Task.isCancelled { throw CancellationError() }
+                    lastFailure = (error as? StudioError)?.message ?? error.localizedDescription
                 }
-                let body = try await withTaskCancellationHandler {
-                    try await preparation.value
-                } onCancel: {
-                    preparation.cancel()
-                }
-                var req = URLRequest(url: try Self.endpoint(base, "/images/edits"))
-                req.httpMethod = "POST"
-                req.setValue("multipart/form-data; boundary=\(Self.multipartBoundary)", forHTTPHeaderField: "Content-Type")
-                req.setValue(auth, forHTTPHeaderField: "Authorization")
-                req.timeoutInterval = timeout
-                req.httpBody = body
-                let (data, response) = try await session.data(for: req)
-                if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                    editsData = data
-                } else {
-                    let http = response as? HTTPURLResponse
-                    let err = Self.readError(status: http?.statusCode ?? -1, body: data)
-                    notes.append("参考图接口不可用（\(err.message)），已降级为纯文字生成——参考图未生效")
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                if Task.isCancelled { throw CancellationError() }
-                notes.append("参考图接口调用失败（\(error.localizedDescription)），已降级为纯文字生成——参考图未生效")
             }
-            if let editsData {
-                // 请求已成功扣费：响应异常时如实报错，不要降级再付一次
-                return try await Self.parseImages(editsData, fallbackModel: config.api.model, notes: notes)
+            if let refsData {
+                // 请求已成功扣费：响应异常时如实报错，不要再换通道付第二次
+                return try await Self.parseImages(refsData, fallbackModel: config.api.model, notes: notes)
             }
+            notes.append("参考图接口都不可用（\(lastFailure.isEmpty ? "未知原因" : lastFailure)），已降级为纯文字生成——参考图未生效")
         }
 
-        // 纯文字生成
-        var payload: [String: Any] = ["model": config.api.model, "prompt": prompt, "n": 1]
-        if let size { payload["size"] = size }
-        if !config.api.quality.isEmpty { payload["quality"] = config.api.quality }
-        var req = URLRequest(url: try Self.endpoint(base, "/images/generations"))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(auth, forHTTPHeaderField: "Authorization")
-        req.timeoutInterval = timeout
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: req)
-        } catch {
-            if Task.isCancelled { throw CancellationError() }
-            throw StudioError(message: "请求失败：\(error.localizedDescription)")
-        }
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let http = response as? HTTPURLResponse
-            throw Self.readError(status: http?.statusCode ?? -1, body: data)
-        }
+        let data = try await sendTextOnly(base: base, auth: auth, config: config,
+                                          prompt: prompt, size: size, timeout: timeout)
         return try await Self.parseImages(data, fallbackModel: config.api.model, notes: notes)
     }
 
@@ -222,6 +202,114 @@ struct ImageStudioClient: Sendable {
             }
         }
         return ids
+    }
+
+    // MARK: 参考图通道
+
+    /// 参考图的两条传递通道
+    private enum RefTransport {
+        /// 千问 / 万相兼容：POST /images/generations，顶层 image 字段（data URI 或 URL）
+        case inlineImage
+        /// OpenAI 官方：POST /images/edits（multipart）
+        case edits
+    }
+
+    /// 模型是否走「generations + image 字段」的参考图通道（DashScope / 千问兼容）。
+    /// qwen-image-2.1-pro 支持 1-10 张参考图，qwen-image-3.0 系列 1-3 张；wan2.x 图生图同理。
+    static func prefersInlineImageRefs(model: String) -> Bool {
+        let m = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return m.hasPrefix("qwen-image") || m.hasPrefix("wan2")
+    }
+
+    /// 读参考图拼 data URI（千问兼容接口的 image 字段）：单张传字符串，多张传数组。
+    /// 支持 JPG/PNG/BMP/TIFF/WEBP/GIF，单张不超过 10MB；这里按文件头判断 MIME。
+    nonisolated static func inlineImageRefs(_ urls: [URL]) throws -> Any {
+        let items: [String] = try urls.map { url in
+            let data = try Data(contentsOf: url)
+            let sniffed = studioSniffImage(data)
+            let mime = sniffed.isEmpty ? "image/png" : studioMime(of: sniffed)
+            return "data:\(mime);base64,\(data.base64EncodedString())"
+        }
+        if items.count == 1 { return items[0] }
+        return items
+    }
+
+    /// 千问 / 万相兼容的参考图通道：POST /images/generations，image 字段带 data URI
+    private func sendInlineRefs(base: String, auth: String, config: StudioConfig,
+                                prompt: String, size: String?,
+                                refURLs: [URL], timeout: TimeInterval) async throws -> Data {
+        // 读整份参考图再 base64 很吃内存，放后台做
+        let imageField = try await Task.detached(priority: .userInitiated) {
+            try Self.inlineImageRefs(refURLs)
+        }.value
+        var payload: [String: Any] = ["model": config.api.model, "prompt": prompt, "n": 1]
+        if let size { payload["size"] = size }
+        if !config.api.quality.isEmpty { payload["quality"] = config.api.quality }
+        payload["image"] = imageField
+        var req = URLRequest(url: try Self.endpoint(base, "/images/generations"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(auth, forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = timeout
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw Self.readError(status: (response as? HTTPURLResponse)?.statusCode ?? -1, body: data)
+        }
+        return data
+    }
+
+    /// OpenAI 官方的参考图通道：POST /images/edits（multipart，多张用 image[]）
+    private func sendEdits(base: String, auth: String, config: StudioConfig,
+                           prompt: String, size: String?,
+                           refURLs: [URL], timeout: TimeInterval) async throws -> Data {
+        // multipart 里要读整份参考图，放后台拼，不占主线程
+        let preparation = Task.detached(priority: .userInitiated) {
+            try Self.editsMultipart(model: config.api.model, prompt: prompt,
+                                    size: size, quality: config.api.quality,
+                                    refURLs: refURLs)
+        }
+        let body = try await withTaskCancellationHandler {
+            try await preparation.value
+        } onCancel: {
+            preparation.cancel()
+        }
+        var req = URLRequest(url: try Self.endpoint(base, "/images/edits"))
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(Self.multipartBoundary)", forHTTPHeaderField: "Content-Type")
+        req.setValue(auth, forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = timeout
+        req.httpBody = body
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw Self.readError(status: (response as? HTTPURLResponse)?.statusCode ?? -1, body: data)
+        }
+        return data
+    }
+
+    /// 纯文字生成：POST /images/generations（不带 image 字段）
+    private func sendTextOnly(base: String, auth: String, config: StudioConfig,
+                              prompt: String, size: String?, timeout: TimeInterval) async throws -> Data {
+        var payload: [String: Any] = ["model": config.api.model, "prompt": prompt, "n": 1]
+        if let size { payload["size"] = size }
+        if !config.api.quality.isEmpty { payload["quality"] = config.api.quality }
+        var req = URLRequest(url: try Self.endpoint(base, "/images/generations"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(auth, forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = timeout
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw StudioError(message: "请求失败：\(error.localizedDescription)")
+        }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw Self.readError(status: (response as? HTTPURLResponse)?.statusCode ?? -1, body: data)
+        }
+        return data
     }
 
     // MARK: 内部

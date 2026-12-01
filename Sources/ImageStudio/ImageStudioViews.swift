@@ -55,7 +55,7 @@ struct ImageStudioSettingsView: View {
             } header: {
                 Text("接口（OpenAI 兼容 /v1/images）")
             } footer: {
-                Text("任何 OpenAI 兼容的 /v1/images 接口都行；有参考图时先走 /images/edits，接口不支持会自动降级为纯文字生成（参考图不生效，会记在生成记录的说明里）。")
+                Text("任何 OpenAI 兼容的 /v1/images 接口都行；有参考图时按模型自动选通道（千问 / 万相模型用 generations 的 image 字段，其它走 /images/edits），都不可用才降级为纯文字生成（参考图不生效，会记在生成记录的说明里）。")
             }
 
             Section("发图时机") {

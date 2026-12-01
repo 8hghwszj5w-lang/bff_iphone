@@ -463,7 +463,7 @@ final class ImageStudioTests: XCTestCase {
         XCTAssertEqual(store.recentRecords.first?.status, "failed", "失败也要落一条历史")
     }
 
-    func testEditsFallbackNoteWhenEndpointMissing() async throws {
+    func testRefsFallbackToInlineImageWhenEditsMissing() async throws {
         let png = stubPNGData()
         StudioStubProtocol.handler = { request in
             let path = request.url?.path ?? ""
@@ -481,10 +481,91 @@ final class ImageStudioTests: XCTestCase {
         args.props = [seed.id]
         let record = try await store.generate(args, source: "tool")
         XCTAssertEqual(record.status, "done")
-        XCTAssertTrue(record.notes.contains { $0.contains("已降级为纯文字生成") },
-                      "edits 不可用要降级并记 note")
+        XCTAssertFalse(record.notes.contains { $0.contains("已降级为纯文字生成") },
+                       "edits 404 时应换 generations+image 通道，参考图仍然生效，不算降级")
         // 参考图确实带上过（refs 里应有道具条目）
         XCTAssertTrue(record.refs.contains { $0.kind == "entry" && $0.category == "props" })
+    }
+
+    func testQwenModelSendsRefsViaGenerationsImageFieldOnly() async throws {
+        let png = stubPNGData()
+        let log = StudioRequestLog()
+        StudioStubProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            log.append(path)
+            // 千问兼容通道：generations 带 image 字段才算参考图请求
+            if path.hasSuffix("/images/generations"), let body = StudioStubProtocol.body(of: request),
+               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               obj["image"] != nil {
+                return (200, Self.generationsPayload(png))
+            }
+            return (500, Data())
+        }
+        let store = makeStore(session: stubSession())
+        store.apiKey = "sk-stub"
+        store.config.api.baseURL = "https://stub.invalid"
+        store.config.api.model = "qwen-image-2.1-pro"
+        let seed = try store.createEntry(category: .characters, name: "小鱼", aliases: [], tags: [],
+                                         description: "", images: [stubPNGData()])
+        var args = StudioGenerateArgs()
+        args.prompt = "画她"
+        args.characters = [seed.id]
+        let record = try await store.generate(args, source: "tool")
+        XCTAssertEqual(record.status, "done")
+        XCTAssertEqual(log.snapshot.last, "/v1/images/generations",
+                       "千问模型应直接走 generations+image，不先试 edits")
+        XCTAssertFalse(log.snapshot.contains { $0.hasSuffix("/images/edits") },
+                       "千问兼容接口不支持 edits，不应该去试")
+        XCTAssertFalse(record.notes.contains { $0.contains("降级") })
+    }
+
+    func testRefsFallbackToTextOnlyWhenBothChannelsFail() async throws {
+        let png = stubPNGData()
+        StudioStubProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/images/edits") { return (404, Data()) }
+            if let body = StudioStubProtocol.body(of: request),
+               let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               obj["image"] != nil {
+                let err = try! JSONSerialization.data(withJSONObject: ["error": ["message": "image not supported"]])
+                return (400, err)
+            }
+            return (200, Self.generationsPayload(png))
+        }
+        let store = makeStore(session: stubSession())
+        store.apiKey = "sk-stub"
+        store.config.api.baseURL = "https://stub.invalid"
+        let seed = try store.createEntry(category: .props, name: "参考图", aliases: [], tags: [],
+                                         description: "", images: [stubPNGData()])
+        var args = StudioGenerateArgs()
+        args.prompt = "在参考图基础上改"
+        args.props = [seed.id]
+        let record = try await store.generate(args, source: "tool")
+        XCTAssertEqual(record.status, "done")
+        XCTAssertTrue(record.notes.contains { $0.contains("已降级为纯文字生成") },
+                      "两条参考图通道都不可用才降级，并记 note")
+    }
+
+    func testInlineImageRefsDataURIAndArrayShape() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("ref.png")
+        try stubPNGData().write(to: url)
+        let single = try ImageStudioClient.inlineImageRefs([url])
+        let one = try XCTUnwrap(single as? String)
+        XCTAssertTrue(one.hasPrefix("data:image/png;base64,"))
+        XCTAssertEqual(one, "data:image/png;base64," + stubPNGData().base64EncodedString())
+
+        let multi = try ImageStudioClient.inlineImageRefs([url, url])
+        let many = try XCTUnwrap(multi as? [String])
+        XCTAssertEqual(many.count, 2)
+    }
+
+    func testPrefersInlineImageRefsByModelName() {
+        XCTAssertTrue(ImageStudioClient.prefersInlineImageRefs(model: "qwen-image-2.1-pro"))
+        XCTAssertTrue(ImageStudioClient.prefersInlineImageRefs(model: "qwen-image-3.0-pro"))
+        XCTAssertTrue(ImageStudioClient.prefersInlineImageRefs(model: "wan2.7-image-pro"))
+        XCTAssertFalse(ImageStudioClient.prefersInlineImageRefs(model: "gpt-image-2"))
+        XCTAssertFalse(ImageStudioClient.prefersInlineImageRefs(model: ""))
     }
 
     func testDeleteRecordMovesFilesToTrash() async throws {
@@ -626,12 +707,47 @@ final class ImageStudioTests: XCTestCase {
 
 // MARK: - URLProtocol 桩
 
+/// 请求路径记录（跨线程安全）：用来断言走了哪条参考图通道
+final class StudioRequestLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: [String] = []
+
+    func append(_ path: String) {
+        lock.lock()
+        paths.append(path)
+        lock.unlock()
+    }
+
+    var snapshot: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return paths
+    }
+}
+
 /// 生图接口离线桩：按 handler 返回状态码与响应体
 final class StudioStubProtocol: URLProtocol {
     static var handler: (@Sendable (URLRequest) -> (Int, Data))?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    /// URLSession 会把 httpBody 转成 httpBodyStream 交给 URLProtocol，
+    /// 桩里要判断请求体内容（比如有没有 image 字段）就得从流里读回来。
+    static func body(of request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let read = stream.read(&buffer, maxLength: buffer.count)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return data.isEmpty ? nil : data
+    }
 
     override func startLoading() {
         guard let handler = Self.handler, let url = request.url else {
